@@ -160,6 +160,28 @@ http.HandleFunc("POST /user", func(w http.ResponseWriter, r *http.Request) {
 
 Reader methods are: `Read`, `ReadMany`, `ReadPartial`, `ReadPartialMany`.
 
+## Typed Maps
+
+By default, JSON numbers in `Doc.Map` are represented as `float64`. Enable
+`WithTypedMap()` to preserve entity numeric types and integer precision from JSON
+input, including integers beyond the exact range of `float64`.
+
+```go
+f := jem.New[User, string]().WithTypedMap()
+doc, err := f.MakePartial([]byte(`{"id":"u-101","age":27}`))
+if err != nil {
+    panic(err)
+}
+fmt.Printf("%T\n", doc.Map["age"]) // int
+```
+
+Untyped JSON numbers remain `float64`. Omitted fields, explicit nulls and nonnumeric
+values are preserved. For `MakeMap` and related methods, integer precision depends
+on the supplied values.
+
+When using a custom ID parser with `WithTypedMap()`, numeric JSON IDs are passed
+as `jsontext.Value`.
+
 ## Custom ID Types
 
 JEM supports any comparable type as an ID, including custom types:

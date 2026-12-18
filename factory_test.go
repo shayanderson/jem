@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-playground/validator/v10"
 )
@@ -2720,4 +2722,268 @@ func BenchmarkFactory_MakePartialMapMany(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+type mockTypedConfig struct {
+	Interval int     `json:"interval,omitempty"`
+	Max      float64 `json:"max"`
+}
+
+type mockTypedLevel int
+
+type mockTypedNote struct {
+	CreatedAt int64  `json:"createdAt"`
+	Text      string `json:"text"`
+}
+
+type mockTyped struct {
+	Config    *mockTypedConfig `json:"config,omitempty"`
+	Count     int64            `json:"count,omitzero"`
+	CreatedAt time.Time        `json:"createdAt,omitzero" validate:"auto:full"`
+	ID        string           `json:"id,omitempty"       validate:"id"`
+	Level     mockTypedLevel   `json:"level,omitempty"`
+	Name      string           `json:"name,omitempty"`
+	Notes     []mockTypedNote  `json:"notes,omitempty"`
+	Size      int64            `json:"size"`
+	Tags      map[string]any   `json:"tags,omitempty"`
+	UpdatedAt int64            `json:"updatedAt,omitzero" validate:"auto"`
+}
+
+type mockTypedNumericID struct {
+	ID   int64  `json:"id"   validate:"id,persist"`
+	Name string `json:"name"`
+}
+
+func newMockTypedFactory() *Factory[mockTyped, string] {
+	return New[mockTyped, string]().WithTypedMap()
+}
+
+func assertTypedMap(t *testing.T, want, got map[string]any) {
+	t.Helper()
+	if !reflect.DeepEqual(want, got) {
+		t.Fatalf("expected map %v, got %v", typedString(want), typedString(got))
+	}
+}
+
+func typedString(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		for k, item := range val {
+			out[k] = typedString(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = typedString(item)
+		}
+		return out
+	default:
+		return fmt.Sprintf("%T(%v)", v, v)
+	}
+}
+
+func TestFactory_WithTypedMap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("converts numbers to field types", func(t *testing.T) {
+		r, err := newMockTypedFactory().Make([]byte(`{"count":1797614890123,"level":2}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(
+			t,
+			map[string]any{"count": int64(1797614890123), "level": mockTypedLevel(2)},
+			r.Map,
+		)
+	})
+
+	t.Run("keeps large integers exact", func(t *testing.T) {
+		r, err := newMockTypedFactory().Make([]byte(`{"count":9007199254740993}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Value.Count != 9007199254740993 {
+			t.Fatalf("expected value count 9007199254740993, got %d", r.Value.Count)
+		}
+		assertTypedMap(t, map[string]any{"count": int64(9007199254740993)}, r.Map)
+	})
+
+	t.Run("keeps explicit zero and null", func(t *testing.T) {
+		r, err := newMockTypedFactory().Make([]byte(`{"level":0,"config":null}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{"level": mockTypedLevel(0), "config": nil}, r.Map)
+	})
+
+	t.Run("keeps omitted nested fields omitted", func(t *testing.T) {
+		r, err := newMockTypedFactory().Make([]byte(`{"config":{"interval":5}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{"config": map[string]any{"interval": 5}}, r.Map)
+	})
+
+	t.Run("converts slice of objects", func(t *testing.T) {
+		r, err := newMockTypedFactory().Make([]byte(`{"notes":[{"createdAt":17,"text":"x"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{
+			"notes": []any{map[string]any{"createdAt": int64(17), "text": "x"}},
+		}, r.Map)
+	})
+
+	t.Run("keeps float fields and untyped values", func(t *testing.T) {
+		r, err := newMockTypedFactory().Make([]byte(`{"config":{"max":1},"tags":{"a":1}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{
+			"config": map[string]any{"max": float64(1)},
+			"tags":   map[string]any{"a": float64(1)},
+		}, r.Map)
+	})
+
+	t.Run("keeps non-numeric auto values", func(t *testing.T) {
+		now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+		r, err := newMockTypedFactory().Make(
+			[]byte(`{"name":"x"}`),
+			AutoMap{"createdAt": func() any { return now }},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{"name": "x", "createdAt": now}, r.Map)
+	})
+
+	t.Run("keeps numeric auto values", func(t *testing.T) {
+		r, err := newMockTypedFactory().MakePartial(
+			[]byte(`{"id":"abc","size":1}`),
+			AutoMap{"updatedAt": func() any { return int64(10) }},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{"size": int64(1), "updatedAt": int64(10)}, r.Map)
+	})
+
+	t.Run("partial", func(t *testing.T) {
+		r, err := newMockTypedFactory().MakePartial(
+			[]byte(`{"id":"abc","size":3}`),
+			AutoMap{"updatedAt": func() any { return int64(10) }},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.ID != "abc" {
+			t.Fatalf("expected id 'abc', got '%s'", r.ID)
+		}
+		assertTypedMap(t, map[string]any{"size": int64(3), "updatedAt": int64(10)}, r.Map)
+	})
+
+	t.Run("many", func(t *testing.T) {
+		r, err := newMockTypedFactory().MakeMany([]byte(`[{"size":1},{"size":2}]`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{"size": int64(1)}, r[0].Map)
+		assertTypedMap(t, map[string]any{"size": int64(2)}, r[1].Map)
+	})
+
+	t.Run("map input", func(t *testing.T) {
+		r, err := newMockTypedFactory().MakeMap(map[string]any{"size": 4, "count": float64(5)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{"size": int64(4), "count": int64(5)}, r.Map)
+	})
+
+	t.Run("numeric id", func(t *testing.T) {
+		const id int64 = 9007199254740993
+
+		r, err := New[mockTypedNumericID, int64]().WithTypedMap().
+			Make([]byte(`{"id":9007199254740993,"name":"x"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.ID != id {
+			t.Fatalf("expected id %d, got %d", id, r.ID)
+		}
+		if r.Value.ID != id {
+			t.Fatalf("expected value id %d, got %d", id, r.Value.ID)
+		}
+		assertTypedMap(t, map[string]any{"id": id, "name": "x"}, r.Map)
+	})
+
+	t.Run("does not modify map input", func(t *testing.T) {
+		in := map[string]any{"config": map[string]any{"interval": float64(5)}}
+		_, err := newMockTypedFactory().MakeMap(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypedMap(t, map[string]any{"config": map[string]any{"interval": float64(5)}}, in)
+	})
+
+	t.Run("rejects fraction for integer field", func(t *testing.T) {
+		_, err := newMockTypedFactory().Make([]byte(`{"size":1.5}`))
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("keeps string option", func(t *testing.T) {
+		type document struct {
+			N int64 `json:"n,string"`
+		}
+		f := New[document, string]().WithTypedMap()
+
+		if _, err := f.Make([]byte(`{"n":5}`)); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		r, err := f.Make([]byte(`{"n":"5"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Value.N != 5 {
+			t.Fatalf("expected value n 5, got %d", r.Value.N)
+		}
+		assertTypedMap(t, map[string]any{"n": "5"}, r.Map)
+	})
+
+	t.Run("untagged nested field", func(t *testing.T) {
+		type nested struct {
+			Count int64
+		}
+		type document struct {
+			Nested nested `json:"nested"`
+		}
+
+		r, err := New[document, string]().WithTypedMap().
+			Make([]byte(`{"nested":{"Count":9007199254740993}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertTypedMap(t, map[string]any{
+			"nested": map[string]any{
+				"Count": int64(9007199254740993),
+			},
+		}, r.Map)
+	})
+}
+
+func TestFactory_WithoutTypedMap(t *testing.T) {
+	t.Parallel()
+
+	r, err := New[mockTyped, string]().Make([]byte(`{"size":2,"config":{"interval":5}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTypedMap(t, map[string]any{
+		"size":   float64(2),
+		"config": map[string]any{"interval": float64(5)},
+	}, r.Map)
 }

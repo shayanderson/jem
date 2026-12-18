@@ -1,17 +1,35 @@
 package jem
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"reflect"
+	"strconv"
 
 	"github.com/go-playground/validator/v10"
 )
 
 // ErrRead is returned when reading from the reader fails
 var ErrRead = errors.New("failed to read input")
+
+// rawNumbers preserves JSON number tokens as jsontext.Value until entity decoding.
+var rawNumbers = json.WithUnmarshalers(json.UnmarshalFromFunc(
+	func(dec *jsontext.Decoder, dst *any) error {
+		if dec.PeekKind() != '0' {
+			return errors.ErrUnsupported
+		}
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		*dst = raw.Clone()
+		return nil
+	},
+))
 
 // AutoMap is a map of auto-generated field names to their values
 type AutoMap = map[string]func() any
@@ -22,16 +40,20 @@ type AutoMap = map[string]func() any
 type Doc[T any, ID comparable] struct {
 	// ID is the value of the ID field
 	ID ID
-	// Map is the raw map representation of the JSON document
+
+	// Map is the raw map representation of the JSON document.
+	// Numbers use entity field types when WithTypedMap is enabled.
 	Map map[string]any
+
 	// Value is the deserialized and validated JSON document
 	Value *T
 }
 
 // Factory is responsible for creating and validating entities
 type Factory[T any, ID comparable] struct {
-	entity  *entity
-	parseID func(any) (ID, bool)
+	entity   *entity
+	parseID  func(any) (ID, bool)
+	typedMap bool
 }
 
 // New creates a new factory for the given entity type
@@ -43,7 +65,7 @@ func New[T any, ID comparable]() *Factory[T, ID] {
 // Make decodes and maps the JSON document to the entity and validates it
 func (f *Factory[T, ID]) Make(data []byte, auto ...AutoMap) (Doc[T, ID], error) {
 	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := f.decodeInput(data, &m); err != nil {
 		return Doc[T, ID]{}, fmt.Errorf("json parse to map failed: %w", err)
 	}
 	return f.MakeMap(m, auto...)
@@ -52,7 +74,7 @@ func (f *Factory[T, ID]) Make(data []byte, auto ...AutoMap) (Doc[T, ID], error) 
 // MakeMany decodes and maps the JSON array to multiple entities and validates them
 func (f *Factory[T, ID]) MakeMany(data []byte, auto ...AutoMap) ([]Doc[T, ID], error) {
 	var arr []map[string]any
-	if err := json.Unmarshal(data, &arr); err != nil {
+	if err := f.decodeInput(data, &arr); err != nil {
 		return nil, fmt.Errorf("json parse to array failed: %w", err)
 	}
 	// check for empty input
@@ -135,7 +157,7 @@ func (f *Factory[T, ID]) MakeMap(m map[string]any, auto ...AutoMap) (Doc[T, ID],
 	}
 
 	// decode and reject unknown nested fields
-	if err := json.Unmarshal(v, &r.Value, json.RejectUnknownMembers(true)); err != nil {
+	if err := f.decodeValue(v, &r); err != nil {
 		return r, fmt.Errorf("json parse failed: %w", err)
 	}
 	// validate
@@ -175,7 +197,7 @@ func (f *Factory[T, ID]) MakeMapMany(arr []map[string]any, auto ...AutoMap) ([]D
 // MakePartial decodes and maps the JSON document to the entity and validates it
 func (f *Factory[T, ID]) MakePartial(data []byte, auto ...AutoMap) (Doc[T, ID], error) {
 	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := f.decodeInput(data, &m); err != nil {
 		return Doc[T, ID]{}, fmt.Errorf("json parse to map failed: %w", err)
 	}
 	return f.MakePartialMap(m, auto...)
@@ -184,7 +206,7 @@ func (f *Factory[T, ID]) MakePartial(data []byte, auto ...AutoMap) (Doc[T, ID], 
 // MakePartialMany decodes and maps the JSON array to multiple entities and validates them
 func (f *Factory[T, ID]) MakePartialMany(data []byte, auto ...AutoMap) ([]Doc[T, ID], error) {
 	var arr []map[string]any
-	if err := json.Unmarshal(data, &arr); err != nil {
+	if err := f.decodeInput(data, &arr); err != nil {
 		return nil, fmt.Errorf("json parse to array failed: %w", err)
 	}
 	// check for empty input
@@ -288,7 +310,7 @@ func (f *Factory[T, ID]) MakePartialMap(m map[string]any, auto ...AutoMap) (Doc[
 	}
 
 	// decode and reject unknown nested fields
-	if err := json.Unmarshal(v, &r.Value, json.RejectUnknownMembers(true)); err != nil {
+	if err := f.decodeValue(v, &r); err != nil {
 		return r, fmt.Errorf("json parse failed: %w", err)
 	}
 
@@ -384,12 +406,71 @@ func (f *Factory[T, ID]) WithIDParser(fn func(any) (ID, bool)) *Factory[T, ID] {
 	return f
 }
 
+// WithTypedMap preserves entity numeric types and integer precision in Doc.Map.
+// Untyped JSON numbers remain float64. Nonnumeric values and map structure are preserved.
+// Custom ID parsers receive numeric JSON IDs as jsontext.Value.
+func (f *Factory[T, ID]) WithTypedMap() *Factory[T, ID] {
+	f.typedMap = true
+	return f
+}
+
+// decodeInput preserves numeric precision when typed-map mode is enabled.
+func (f *Factory[T, ID]) decodeInput(data []byte, dst any) error {
+	if f.typedMap {
+		return json.Unmarshal(data, dst, rawNumbers)
+	}
+	return json.Unmarshal(data, dst)
+}
+
+// decodeValue decodes the entity and applies captured numeric types to its map
+// when typed-map mode is enabled.
+func (f *Factory[T, ID]) decodeValue(data []byte, r *Doc[T, ID]) error {
+	if !f.typedMap {
+		return json.Unmarshal(data, &r.Value, json.RejectUnknownMembers(true))
+	}
+
+	numbers := map[jsontext.Pointer]any{}
+	capture := json.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst any) error {
+		if dec.PeekKind() != '0' {
+			return errors.ErrUnsupported
+		}
+		v := reflect.ValueOf(dst).Elem()
+		if !isNumberKind(v.Kind()) {
+			return errors.ErrUnsupported
+		}
+		if err := json.UnmarshalDecode(dec, dst, json.WithUnmarshalers(nil)); err != nil {
+			return err
+		}
+		numbers[dec.StackPointer()] = v.Interface()
+		return nil
+	})
+	err := json.Unmarshal(
+		data,
+		&r.Value,
+		json.RejectUnknownMembers(true),
+		json.WithUnmarshalers(capture),
+	)
+	if err != nil {
+		return err
+	}
+
+	r.Map = typedValue(r.Map, "", numbers).(map[string]any)
+	return nil
+}
+
 // makeID converts the given value to the ID type using the parser function if provided
 // otherwise, it attempts to cast the value to the ID type directly
 // returns an error if the conversion fails
 func (f *Factory[T, ID]) makeID(v any) (ID, bool) {
 	if f.parseID != nil {
 		return f.parseID(v)
+	}
+
+	// numbers are raw JSON in typed map mode
+	if raw, ok := v.(jsontext.Value); ok && f.typedMap {
+		var id ID
+		err := json.Unmarshal(raw, &id)
+		return id, err == nil
 	}
 
 	id, ok := v.(ID)
@@ -413,6 +494,58 @@ func StringIDParser[ID ~string]() func(any) (ID, bool) {
 
 		return ID(s), true
 	}
+}
+
+// isNumber reports whether v is a JSON number or a Go numeric value.
+func isNumber(v any) bool {
+	if raw, ok := v.(jsontext.Value); ok {
+		return raw.Kind() == '0'
+	}
+	return v != nil && isNumberKind(reflect.TypeOf(v).Kind())
+}
+
+// isNumberKind reports whether k is an integer or floating-point kind.
+func isNumberKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
+}
+
+// typedValue copies maps and slices, replacing numbers by JSON pointer.
+// Unmatched raw numbers become float64 when representable.
+func typedValue(v any, ptr jsontext.Pointer, numbers map[jsontext.Pointer]any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[k] = typedValue(item, ptr.AppendToken(k), numbers)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = typedValue(item, ptr.AppendToken(strconv.Itoa(i)), numbers)
+		}
+		return out
+	}
+
+	if isNumber(v) {
+		if n, ok := numbers[ptr]; ok {
+			return n
+		}
+	}
+	if raw, ok := v.(jsontext.Value); ok {
+		f, err := strconv.ParseFloat(string(raw), 64)
+		if err == nil {
+			return f
+		}
+	}
+	return v
 }
 
 // validationErrorHandler handles validation errors and returns a formatted error
